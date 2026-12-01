@@ -124,6 +124,45 @@ function metaChiSquarePValue(q, df) {
 // ═══════════════════════════════════════════════════════════════
 
 /**
+ * True when a study carries a usable reported ratio estimate (HR / RR / OR with 95% CI).
+ */
+function hasReportedRatio(s) {
+  if (!s) return false;
+  const est = Number(s.ratioEst), lo = Number(s.ratioLo), hi = Number(s.ratioHi);
+  return Number.isFinite(est) && Number.isFinite(lo) && Number.isFinite(hi) &&
+         lo > 0 && est > 0 && hi > 0 && lo <= est && est <= hi && hi > lo;
+}
+
+/**
+ * Generic inverse-variance effect from a reported ratio and its 95% CI.
+ * SE(log ratio) = (ln(upper) - ln(lower)) / (2 × 1.96)   [Cochrane Handbook §6.3.2]
+ */
+function calculateReportedRatioEffect(s, measure, zCrit) {
+  if (measure !== 'RR' && measure !== 'OR') {
+    return { valid: false, error: `Reported ${s.ratioMeasure || 'ratio'} estimates cannot be pooled as a ${measure}; switch the effect measure to RR or OR, or enter 2×2 counts` };
+  }
+  const est = Number(s.ratioEst), lo = Number(s.ratioLo), hi = Number(s.ratioHi);
+  const logEffect = Math.log(est);
+  const se = (Math.log(hi) - Math.log(lo)) / (2 * 1.959964);
+  if (!(se > 0) || !Number.isFinite(se)) {
+    return { valid: false, error: 'Reported confidence interval is invalid' };
+  }
+  return {
+    valid: true,
+    isGIV: true,
+    reportedMeasure: s.ratioMeasure || measure,
+    hasZero: false,
+    isDoubleZero: false,
+    effect: est,
+    logEffect,
+    variance: se * se,
+    se,
+    ciLow: Math.exp(logEffect - zCrit * se),
+    ciHigh: Math.exp(logEffect + zCrit * se)
+  };
+}
+
+/**
  * Computes individual study effect size, variance, SE, and 95% CI for binary data.
  */
 function calculateBinaryStudyEffect(s, measure, zCrit) {
@@ -131,11 +170,15 @@ function calculateBinaryStudyEffect(s, measure, zCrit) {
     return { valid: false, error: 'Hierarchical/win ratio outcomes cannot be pooled as binary event counts (Cochrane §6.4.1)' };
   }
 
-  if (s.e1 === null || s.e1 === undefined || s.e1 === '' ||
-      s.e2 === null || s.e2 === undefined || s.e2 === '' ||
-      s.n1 === null || s.n1 === undefined || s.n1 === '' ||
-      s.n2 === null || s.n2 === undefined || s.n2 === '') {
-    return { valid: false, error: 'Event counts and sample sizes must be specified' };
+  const isBlank = v => v === null || v === undefined || v === '';
+  if (isBlank(s.e1) || isBlank(s.e2) || isBlank(s.n1) || isBlank(s.n2)) {
+    // Generic inverse-variance fallback (Cochrane Handbook §6.3.2 / §10.3):
+    // a study that reports only a ratio estimate with its 95% CI can still be
+    // pooled on the log scale, with SE recovered from the CI width.
+    if (hasReportedRatio(s)) {
+      return calculateReportedRatioEffect(s, measure, zCrit);
+    }
+    return { valid: false, error: 'Event counts and sample sizes (or a reported HR/RR/OR with 95% CI) must be specified' };
   }
 
   let e1 = Number(String(s.e1).replace(/,/g, ''));
@@ -466,9 +509,15 @@ function executeMetaAnalysis(state) {
   if (eligibleStudies.length < 2) {
     const suggestedCount = (state.studies || []).filter(s => s.suggestedCounts && !s.verified).length;
     if (suggestedCount > 0 && eligibleStudies.length + suggestedCount >= 2) {
-      warnings.push(`${suggestedCount} ${suggestedCount === 1 ? 'study has' : 'studies have'} extracted counts awaiting confirmation. Click "✓ Confirm All Suggested" to pool them.`);
+      warnings.push(`${suggestedCount} ${suggestedCount === 1 ? 'study has' : 'studies have'} extracted values (2×2 counts or reported ratios) awaiting confirmation. Click "✓ Confirm All Suggested" to pool them.`);
     } else {
-      errors.push(`At least 2 studies are required for quantitative meta-analysis (current eligible studies: ${eligibleStudies.length}${suggestedCount > 0 ? `, suggested awaiting confirmation: ${suggestedCount}` : ''}).`);
+      const total = (state.studies || []).length;
+      const hint = total === 0
+        ? ' No included studies are loaded: include studies in Step 3 or add them manually.'
+        : (eligibleStudies.length + suggestedCount === 0
+          ? ` None of the ${total} included abstracts reports 2×2 counts or a ratio with 95% CI. Enter values from the full texts (✏️ / + Manual Entry) or import a CSV.`
+          : ' Enter values for more studies from the full texts or import a CSV.');
+      errors.push(`At least 2 studies are required for quantitative meta-analysis (pooled so far: ${eligibleStudies.length}${suggestedCount > 0 ? `, suggested awaiting confirmation: ${suggestedCount}` : ''}).${hint}`);
     }
     return {
       isValid: false,
@@ -519,6 +568,15 @@ function executeMetaAnalysis(state) {
       calc,
       wFE: 1.0 / calc.variance
     });
+  }
+
+  const givStudies = evaluated.filter(s => s.calc && s.calc.isGIV);
+  if (givStudies.length > 0) {
+    warnings.push(`${givStudies.length} ${givStudies.length === 1 ? 'study contributes' : 'studies contribute'} a reported ratio estimate with 95% CI (no 2×2 counts), pooled on the log scale by generic inverse-variance (Cochrane Handbook §10.3). Event totals exclude ${givStudies.length === 1 ? 'this study' : 'these studies'}.`);
+    const mismatched = givStudies.filter(s => s.calc.reportedMeasure && s.calc.reportedMeasure !== state.effectMeasure);
+    if (mismatched.length > 0) {
+      warnings.push(`Mixed effect measures: ${mismatched.map(s => `"${s.studyId}" reports ${s.calc.reportedMeasure}`).join('; ')}, pooled alongside ${state.effectMeasure}. HR, RR and OR approximate each other only when events are rare; interpret the pooled estimate cautiously.`);
+    }
   }
 
   if (evaluated.length < 2) {
@@ -712,7 +770,7 @@ function renderForestPlotSVG(state, results) {
       return `<div style="padding:40px 24px;text-align:center;color:#0f172a;font-size:0.95rem;background:linear-gradient(135deg,#f0fdfa 0%,#e6fffa 100%);border-radius:10px;border:1.5px dashed #0f6b6b">
         <div style="font-size:1.1rem;font-weight:700;color:#0f6b6b;margin-bottom:8px;">📊 Forest Plot Ready to Generate</div>
         <p style="margin:0 0 16px;color:#334155;font-size:0.88rem;max-width:560px;margin-left:auto;margin-right:auto;line-height:1.5;">
-          <strong>${suggestedCount}</strong> ${suggestedCount === 1 ? 'study has' : 'studies have'} extracted arm counts awaiting reviewer confirmation${confirmedCount > 0 ? ` (${confirmedCount} already confirmed)` : ''}. Verify the suggested counts in the table below or confirm all to pool and render the Forest Plot.
+          <strong>${suggestedCount}</strong> ${suggestedCount === 1 ? 'study has' : 'studies have'} extracted values (2×2 counts or a reported HR/RR/OR with 95% CI) awaiting reviewer confirmation${confirmedCount > 0 ? ` (${confirmedCount} already confirmed)` : ''}. Verify the suggested counts in the table below or confirm all to pool and render the Forest Plot.
         </p>
         <button type="button" onclick="confirmAllSuggestedStudies()" style="padding:9px 18px;font-size:0.88rem;font-weight:700;background:#0f6b6b;color:#fff;border:none;border-radius:8px;cursor:pointer;box-shadow:0 2px 8px rgba(15,107,107,0.2);">✓ Confirm All Suggested &amp; Render Plot</button>
       </div>`;
@@ -721,7 +779,7 @@ function renderForestPlotSVG(state, results) {
     return `<div style="padding:40px 24px;text-align:center;color:#64748b;font-size:0.95rem;background:#f8fafc;border-radius:10px;border:1px dashed #cbd5e1">
       <div style="font-size:1.05rem;font-weight:700;color:#334155;margin-bottom:8px;">📊 No Forest Plot Available Yet</div>
       <p style="margin:0 0 14px;font-size:0.86rem;max-width:600px;margin-left:auto;margin-right:auto;line-height:1.5;">
-        At least <strong>2</strong> eligible studies with complete numerical counts are required for statistical pooling (currently <strong>${confirmedCount}</strong> confirmed${suggestedCount > 0 ? `, <strong>${suggestedCount}</strong> suggested` : ''} out of ${studies.length} included). Many published abstracts report only Hazard Ratios or narrative summaries without raw 2×2 counts.
+        At least <strong>2</strong> eligible studies with complete numerical counts are required for statistical pooling (currently <strong>${confirmedCount}</strong> confirmed${suggestedCount > 0 ? `, <strong>${suggestedCount}</strong> suggested` : ''} out of ${studies.length} included). SysRevAI looks for raw 2×2 counts and, failing that, a reported HR/RR/OR with its 95% CI; abstracts that report neither (narrative summaries, p-values only) need values entered from the full text.
       </p>
       <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
         <button type="button" onclick="openImportStudyModal()" style="padding:8px 14px;font-size:0.84rem;font-weight:600;background:#0f6b6b;color:#fff;border:none;border-radius:6px;cursor:pointer;">+ Enter / Upload Study Counts</button>
@@ -834,10 +892,14 @@ function renderForestPlotSVG(state, results) {
     const highX = valToX(s.calc.ciHigh);
     const boxSize = Math.max(5, Math.min(18, Math.sqrt(s.weightPct) * 2.8));
 
-    const expText = state.outcomeType === 'binary' 
+    const expText = s.calc.isGIV
+      ? `Reported ${escapeXml(s.calc.reportedMeasure)}`
+      : state.outcomeType === 'binary' 
       ? `${s.e1} / ${s.n1}` 
       : `${Number(s.m1).toFixed(1)} ± ${Number(s.s1).toFixed(1)} (${s.n1})`;
-    const ctrlText = state.outcomeType === 'binary' 
+    const ctrlText = s.calc.isGIV
+      ? '—'
+      : state.outcomeType === 'binary' 
       ? `${s.e2} / ${s.n2}` 
       : `${Number(s.m2).toFixed(1)} ± ${Number(s.s2).toFixed(1)} (${s.n2})`;
 
@@ -873,10 +935,14 @@ function renderForestPlotSVG(state, results) {
   const diamondHalfHeight = 7;
   const diamondPoints = `${pooledLowX},${summaryY} ${pooledX},${summaryY - diamondHalfHeight} ${pooledHighX},${summaryY} ${pooledX},${summaryY + diamondHalfHeight}`;
 
-  const totalExpStr = state.outcomeType === 'binary' 
+  const totalExpStr = (state.outcomeType === 'binary' && !pooled.totalN1)
+    ? '—'
+    : state.outcomeType === 'binary' 
     ? `${pooled.totalE1} / ${pooled.totalN1}` 
     : `N = ${pooled.totalN1}`;
-  const totalCtrlStr = state.outcomeType === 'binary' 
+  const totalCtrlStr = (state.outcomeType === 'binary' && !pooled.totalN2)
+    ? '—'
+    : state.outcomeType === 'binary' 
     ? `${pooled.totalE2} / ${pooled.totalN2}` 
     : `N = ${pooled.totalN2}`;
   const pooledEffectStr = `${pooled.pointEstimate.toFixed(2)} [${pooled.ciLow.toFixed(2)}, ${pooled.ciHigh.toFixed(2)}]`;
@@ -1372,7 +1438,7 @@ function syncMetaStudiesFromIncluded(includedPapers) {
     const outcomeType = isHierarchical ? 'hierarchical' : 'binary';
 
     // Suggest clinical values from abstract (suggested only, never auto-verified or auto-pooled)
-    const suggestedCounts = isHierarchical ? null : extractBinarySuggestionFromAbstract(p.abstract);
+    const suggestedCounts = isHierarchical ? null : extractBinaryOrRatioSuggestion(p.abstract);
 
     return {
       id: p.id || `study-${idx + 1}`,
@@ -1397,7 +1463,7 @@ function syncMetaStudiesFromIncluded(includedPapers) {
       status: suggestedCounts ? 'suggested' : 'unextracted',
       note: isHierarchical 
         ? 'Excluded from binary pooling: Hierarchical/win ratio outcome requires specialized synthesis (Cochrane §6.4.1).'
-        : (suggestedCounts ? `Suggested from abstract: "${suggestedCounts.evidenceText.length > 50 ? suggestedCounts.evidenceText.slice(0, 47) + '...' : suggestedCounts.evidenceText}" (Requires confirmation)` : 'Counts not reported or require manual extraction from full text')
+        : (suggestedCounts ? `Suggested from abstract: "${suggestedCounts.evidenceText.length > 50 ? suggestedCounts.evidenceText.slice(0, 47) + '...' : suggestedCounts.evidenceText}" (Requires confirmation)` : 'Abstract reports neither 2×2 counts nor a ratio with 95% CI; extract from full text')
     };
   });
 }
@@ -1410,6 +1476,83 @@ function splitSentences(text) {
     .replace(/\b(approx|dept|vol|pp|ed)\./gi, '$1__DOT__');
   const rawSentences = protectedText.split(/(?<=[.!?])\s+(?=[A-Z])/);
   return rawSentences.map(s => s.replace(/__DOT__/g, '.').trim()).filter(Boolean);
+}
+
+/**
+ * Suggests a reported ratio estimate (HR / RR / OR with 95% CI) from an abstract.
+ * Used only when no 2×2 counts are found. Never auto-pooled: the reviewer confirms it.
+ * e.g. "hazard ratio, 0.74; 95% CI, 0.58 to 0.95" · "(HR 0.81, 95% CI 0.70–0.93)" · "aOR = 1.42 (95% CI: 1.10-1.83)"
+ */
+function extractRatioSuggestionFromAbstract(abstractText) {
+  if (!abstractText || typeof abstractText !== 'string') return null;
+  // Abbreviations are matched case-sensitively so the word "or" is never read as an odds ratio.
+  const MEASURE = '((?:[Aa]djusted\\s+)?(?:[Hh]azard|[Rr]isk|[Oo]dds)\\s+[Rr]atio|(?:[Aa]djusted\\s+)?[Rr]elative\\s+[Rr]isk|a?HR|a?RR|a?OR)';
+  const NUM = '(\\d{1,3}(?:\\.\\d+)?)';
+  const re = new RegExp(`\\b${MEASURE}\\b[^\\d;.]{0,30}?${NUM}[^\\d]{0,12}?95\\s*%\\s*(?:CI|[Cc]onfidence\\s+[Ii]nterval|[Cc]\\.[Ii]\\.)[^\\d]{0,10}?${NUM}\\s*(?:-|–|—|to|,|;)\\s*${NUM}`, 'g');
+  const normalise = raw => {
+    const t = raw.toLowerCase();
+    if (/hazard|hr$/.test(t)) return 'HR';
+    if (/odds|or$/.test(t)) return 'OR';
+    return 'RR';
+  };
+  for (const sent of splitSentences(abstractText)) {
+    // Pooled estimates from secondary syntheses are not primary-study effects.
+    if (/\b(pooled|meta-analy|network meta|summary estimate)\b/i.test(sent)) continue;
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(sent)) !== null) {
+      const est = parseFloat(m[2]), lo = parseFloat(m[3]), hi = parseFloat(m[4]);
+      if (!(lo > 0 && est > 0 && hi > lo && lo <= est && est <= hi && hi / lo < 1000)) continue;
+      return {
+        type: 'ratio',
+        measure: normalise(m[1]),
+        est, lo, hi,
+        evidenceText: sent.trim()
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Suggestion for a binary outcome: prefer raw 2×2 counts, fall back to a reported ratio.
+ */
+function extractBinaryOrRatioSuggestion(abstractText) {
+  return extractBinarySuggestionFromAbstract(abstractText) || extractRatioSuggestionFromAbstract(abstractText);
+}
+
+/**
+ * Copies a confirmed suggestion into the study's pooling fields.
+ */
+function applySuggestionToStudy(s) {
+  const sug = s.suggestedCounts;
+  if (!sug) return false;
+  if (sug.type === 'continuous') {
+    s.m1 = sug.m1; s.s1 = sug.s1; s.n1 = sug.n1;
+    s.m2 = sug.m2; s.s2 = sug.s2; s.n2 = sug.n2;
+  } else if (sug.type === 'ratio') {
+    s.ratioMeasure = sug.measure;
+    s.ratioEst = sug.est;
+    s.ratioLo = sug.lo;
+    s.ratioHi = sug.hi;
+  } else {
+    s.e1 = sug.e1; s.n1 = sug.n1;
+    s.e2 = sug.e2; s.n2 = sug.n2;
+  }
+  s.verified = true;
+  s.includedInPool = true;
+  s.status = 'verified';
+  s.note = sug.type === 'ratio'
+    ? `Verified by reviewer: reported ${sug.measure} ${sug.est} (95% CI ${sug.lo}–${sug.hi}) from abstract`
+    : 'Verified and confirmed by reviewer from publication abstract';
+  return true;
+}
+
+function describeSuggestion(sug) {
+  if (!sug) return '';
+  if (sug.type === 'continuous') return `m1=${sug.m1} vs m2=${sug.m2}`;
+  if (sug.type === 'ratio') return `${sug.measure} ${sug.est} [${sug.lo}, ${sug.hi}]`;
+  return `${sug.e1}/${sug.n1} vs ${sug.e2}/${sug.n2}`;
 }
 
 function extractBinarySuggestionFromAbstract(abstractText) {
@@ -1694,7 +1837,7 @@ function suggestValuesFromAbstracts() {
 
     const abs = s.abstract || '';
     const suggestion = isBinary 
-      ? extractBinarySuggestionFromAbstract(abs)
+      ? extractBinaryOrRatioSuggestion(abs)
       : extractContinuousSuggestionFromAbstract(abs);
 
     if (suggestion) {
@@ -1717,8 +1860,14 @@ function suggestValuesFromAbstracts() {
       s.s1 = null;
       s.m2 = null;
       s.s2 = null;
+      s.ratioMeasure = null;
+      s.ratioEst = null;
+      s.ratioLo = null;
+      s.ratioHi = null;
       s.evidenceText = null;
-      s.note = 'Counts not reported or require manual extraction from full text';
+      s.note = isBinary
+        ? 'Abstract reports neither 2×2 counts nor a ratio with 95% CI; extract from full text'
+        : 'Means/SDs not reported in abstract; extract from full text';
     }
   });
 
@@ -1736,23 +1885,7 @@ function autoExtractAndCompleteMetaAnalysis() {
 function confirmStudyCounts(idx) {
   const s = META_ANALYSIS_STATE.studies[idx];
   if (!s || !s.suggestedCounts) return;
-  if (s.suggestedCounts.type === 'continuous') {
-    s.m1 = s.suggestedCounts.m1;
-    s.s1 = s.suggestedCounts.s1;
-    s.n1 = s.suggestedCounts.n1;
-    s.m2 = s.suggestedCounts.m2;
-    s.s2 = s.suggestedCounts.s2;
-    s.n2 = s.suggestedCounts.n2;
-  } else {
-    s.e1 = s.suggestedCounts.e1;
-    s.n1 = s.suggestedCounts.n1;
-    s.e2 = s.suggestedCounts.e2;
-    s.n2 = s.suggestedCounts.n2;
-  }
-  s.verified = true;
-  s.includedInPool = true;
-  s.status = 'verified';
-  s.note = 'Verified and confirmed by reviewer from publication abstract';
+  applySuggestionToStudy(s);
   refreshMetaAnalysisWorkspace();
   syncMetaResultsToManuscript();
 }
@@ -1761,26 +1894,7 @@ function confirmAllSuggestedStudies() {
   if (!Array.isArray(META_ANALYSIS_STATE.studies)) return;
   let confirmedCount = 0;
   META_ANALYSIS_STATE.studies.forEach(s => {
-    if (s.suggestedCounts && !s.verified) {
-      if (s.suggestedCounts.type === 'continuous') {
-        s.m1 = s.suggestedCounts.m1;
-        s.s1 = s.suggestedCounts.s1;
-        s.n1 = s.suggestedCounts.n1;
-        s.m2 = s.suggestedCounts.m2;
-        s.s2 = s.suggestedCounts.s2;
-        s.n2 = s.suggestedCounts.n2;
-      } else {
-        s.e1 = s.suggestedCounts.e1;
-        s.n1 = s.suggestedCounts.n1;
-        s.e2 = s.suggestedCounts.e2;
-        s.n2 = s.suggestedCounts.n2;
-      }
-      s.verified = true;
-      s.includedInPool = true;
-      s.status = 'verified';
-      s.note = 'Verified and confirmed by reviewer from publication abstract';
-      confirmedCount++;
-    }
+    if (s.suggestedCounts && !s.verified && applySuggestionToStudy(s)) confirmedCount++;
   });
   if (confirmedCount > 0) {
     refreshMetaAnalysisWorkspace();
@@ -2262,11 +2376,12 @@ function renderMetaStudyTableRow(s, idx, state) {
         ${s.suggestedCounts && !s.verified ? `
           <div style="margin-top:4px;">
             <button type="button" onclick="confirmStudyCounts(${idx})" style="font-size:0.72rem;background:#ccfbf1;color:#0f6b6b;border:1px solid #0f6b6b;border-radius:4px;padding:3px 8px;cursor:pointer;font-weight:700;" title="Click to verify and confirm suggested counts into pooling cohort">
-              ⚡ Confirm: ${s.suggestedCounts.type === 'continuous' ? `m1=${s.suggestedCounts.m1} vs m2=${s.suggestedCounts.m2}` : `${s.suggestedCounts.e1}/${s.suggestedCounts.n1} vs ${s.suggestedCounts.e2}/${s.suggestedCounts.n2}`}
+              ⚡ Confirm: ${escapeXml(describeSuggestion(s.suggestedCounts))}
             </button>
           </div>
         ` : ''}
         ${s.verified ? `<div style="margin-top:2px;"><span style="font-size:0.68rem;background:#dcfce7;color:#166534;padding:1px 6px;border-radius:4px;font-weight:700;">✓ Verified</span></div>` : ''}
+        ${isBinary && hasReportedRatio(s) && (s.e1 === null || s.e1 === undefined || s.e1 === '') ? `<div style="margin-top:2px;"><span style="font-size:0.68rem;background:#e0f2fe;color:#075985;padding:1px 6px;border-radius:4px;font-weight:700;" title="Pooled by generic inverse-variance from the reported ratio and 95% CI. Enter 2×2 counts to override.">Reported ${escapeXml(s.ratioMeasure || 'ratio')} ${s.ratioEst} [${s.ratioLo}, ${s.ratioHi}] · GIV</span></div>` : ''}
         ${s.note ? `<div style="font-size:0.68rem;color:#64748b;margin-top:2px;" title="${escapeXml(s.note)}">ℹ️ ${escapeXml(s.note.length > 40 ? s.note.slice(0, 38) + '...' : s.note)}</div>` : ''}
         ${s.fileName ? `<div style="font-size:0.70rem;color:#0f6b6b;display:flex;align-items:center;gap:3px;margin-top:2px;" title="Imported from PC"><span style="font-size:0.75rem">📄</span> ${escapeXml(s.fileName)}</div>` : ''}
       </td>
@@ -3172,7 +3287,7 @@ function exportMetaAnalysisCSV() {
   if (state.outcomeType === 'binary') {
     csv += `,Exp Events (e1),Exp Total (n1),Ctrl Events (e2),Ctrl Total (n2),${state.effectMeasure},95% CI Lower,95% CI Upper,Weight (%)\n`;
     res.studiesEvaluated.forEach(s => {
-      csv += `"${s.studyId}","${s.design}","${s.includedInPool !== false ? 'Yes' : 'No'}",${s.e1},${s.n1},${s.e2},${s.n2},${s.calc.effect.toFixed(4)},${s.calc.ciLow.toFixed(4)},${s.calc.ciHigh.toFixed(4)},${s.weightPct.toFixed(2)}\n`;
+      csv += `"${s.studyId}","${s.design}","${s.includedInPool !== false ? 'Yes' : 'No'}",${s.calc.isGIV ? `"reported ${s.calc.reportedMeasure}",,,` : `${s.e1},${s.n1},${s.e2},${s.n2}`},${s.calc.effect.toFixed(4)},${s.calc.ciLow.toFixed(4)},${s.calc.ciHigh.toFixed(4)},${s.weightPct.toFixed(2)}\n`;
     });
   } else {
     csv += `,Exp Mean (m1),Exp SD (s1),Exp N (n1),Ctrl Mean (m2),Ctrl SD (s2),Ctrl N (n2),${state.effectMeasure},95% CI Lower,95% CI Upper,Weight (%)\n`;
@@ -3284,6 +3399,7 @@ if (typeof window !== 'undefined') {
   window.META_ANALYSIS_STATE = META_ANALYSIS_STATE;
   window.initiateMetaAnalysis = initiateMetaAnalysis;
   window.autoExtractAndCompleteMetaAnalysis = autoExtractAndCompleteMetaAnalysis;
+  window.extractRatioSuggestionFromAbstract = extractRatioSuggestionFromAbstract;
   window.suggestValuesFromAbstracts = suggestValuesFromAbstracts;
   window.confirmStudyCounts = confirmStudyCounts;
   window.confirmAllSuggestedStudies = confirmAllSuggestedStudies;
@@ -3386,6 +3502,9 @@ if (typeof module !== 'undefined' && module.exports) {
     exportMetaAnalysisCSV,
     exportMetaAnalysisPDF,
     syncMetaStudiesFromIncluded,
+    extractRatioSuggestionFromAbstract,
+    extractBinaryOrRatioSuggestion,
+    hasReportedRatio,
     executeMetaAnalysis,
     calculateBinaryStudyEffect,
     calculateContinuousStudyEffect,

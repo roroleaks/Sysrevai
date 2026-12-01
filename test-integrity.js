@@ -460,6 +460,88 @@ assert(
   'TEST 18: resetApp() clears localStorage, STATE, and META_ANALYSIS_STATE for a clean restart'
 );
 
+// Test 19: Reported ratio estimates (HR/RR/OR + 95% CI) are suggested when 2×2 counts are absent
+const ratioCases = [
+  ['The primary outcome occurred less often with semaglutide (hazard ratio, 0.74; 95% confidence interval [CI], 0.58 to 0.95; P<0.001).', 'HR', 0.74, 0.58, 0.95],
+  ['MACE was reduced (HR 0.81, 95% CI 0.70–0.93).', 'HR', 0.81, 0.70, 0.93],
+  ['Exposure was associated with preeclampsia (aOR = 1.42, 95% CI: 1.10-1.83).', 'OR', 1.42, 1.10, 1.83],
+  ['The relative risk was 0.62 (95% CI 0.45 to 0.85) for preterm birth.', 'RR', 0.62, 0.45, 0.85]
+];
+const ratioOk = ratioCases.every(([txt, m, e, l, h]) => {
+  const r = extractRatioSuggestionFromAbstract(txt);
+  return r && r.type === 'ratio' && r.measure === m && r.est === e && r.lo === l && r.hi === h;
+});
+assert(ratioOk, 'TEST 19.1: Ratio extractor reads NEJM/Lancet/JAMA-style HR, OR and RR reporting with 95% CI');
+
+assert(
+  extractRatioSuggestionFromAbstract('Patients with diabetes or 95% CI were enrolled 1.2 to 3.4.') === null &&
+  extractRatioSuggestionFromAbstract('The pooled HR was 0.86 (95% CI 0.80-0.93) across 8 trials.') === null &&
+  extractRatioSuggestionFromAbstract('No significant difference was observed (P = 0.21).') === null,
+  'TEST 19.2: Ratio extractor ignores the word "or", pooled secondary estimates, and p-value-only abstracts'
+);
+
+const ratioSynced = syncMetaStudiesFromIncluded([
+  { title: 'Trial A', authors: 'Smith J, Doe K', year: 2023, abstract: 'MACE was reduced with drug X (HR 0.81, 95% CI 0.70-0.93).' }
+]);
+assert(
+  ratioSynced[0].suggestedCounts && ratioSynced[0].suggestedCounts.type === 'ratio' &&
+  ratioSynced[0].includedInPool === false && ratioSynced[0].verified === false &&
+  ratioSynced[0].ratioEst === undefined,
+  'TEST 19.3: Ratio suggestions require reviewer confirmation and are never auto-pooled'
+);
+
+const givState = {
+  outcomeType: 'binary', effectMeasure: 'RR', model: 'fixed', confLevel: 0.95,
+  studies: [
+    { id: 'g1', studyId: 'GIV A', ratioMeasure: 'RR', ratioEst: 0.80, ratioLo: 0.64, ratioHi: 1.00, includedInPool: true, verified: true },
+    { id: 'g2', studyId: 'GIV B', ratioMeasure: 'RR', ratioEst: 0.80, ratioLo: 0.64, ratioHi: 1.00, includedInPool: true, verified: true }
+  ]
+};
+const givRes = executeMetaAnalysis(givState);
+const expectedSE = (Math.log(1.00) - Math.log(0.64)) / (2 * 1.959964) / Math.sqrt(2);
+assert(
+  givRes.isValid && Math.abs(givRes.pooled.pointEstimate - 0.80) < 1e-9 &&
+  Math.abs(Math.log(givRes.pooled.ciHigh) - Math.log(0.80) - 1.96 * expectedSE) < 1e-3 &&
+  givRes.warnings.some(w => /generic inverse-variance/i.test(w)),
+  'TEST 19.4: Generic inverse-variance pooling recovers SE from the reported 95% CI (Cochrane §6.3.2)'
+);
+givState.effectMeasure = 'RD';
+assert(!executeMetaAnalysis(givState).isValid, 'TEST 19.5: Reported ratios are refused for risk-difference pooling');
+
+// Test 20: Screening excludes reviews hidden behind "patients" titles, abstract-only NMAs, and Crossref peer-review artefacts
+const reviewWithPatients = classifyStudyDesign({ title: 'GLP-1 Receptor Agonists for the Reduction of Atherosclerotic Cardiovascular Risk in Patients With Type 2 Diabetes', abstract: 'Patients with type 2 diabetes are at high risk.', pubType: ['review'] });
+const nmaAbstract = classifyStudyDesign({ title: 'Efficacy and Safety of GLP-1 Receptor Agonists for Weight Loss in Adults', abstract: 'METHODS: We conducted a systematic review and Bayesian network meta-analysis (NMA) of 19 randomized controlled trials (RCTs) including 29,506 adults.', pubType: ['article'] });
+const peerReviewDoc = classifyStudyDesign({ title: 'Review for "Efficacy and Safety of GLP-1 Receptor Agonists on Cardiovascular Outcomes"', abstract: '', pubType: ['peer-review'] });
+const decisionLetter = classifyStudyDesign({ title: 'Decision letter for "Association of GLP-1 Receptor Agonists With Outcomes"', abstract: '', pubType: ['journal-article'] });
+const realRct = classifyStudyDesign({ title: 'Semaglutide and Cardiovascular Outcomes in Patients with Type 2 Diabetes', abstract: 'In this randomized, double-blind, placebo-controlled trial, we assigned 3297 patients to semaglutide or placebo.', pubType: ['research-article'] });
+assert(
+  !reviewWithPatients.isEligible && !nmaAbstract.isEligible && !peerReviewDoc.isEligible && !decisionLetter.isEligible && realRct.isEligible,
+  'TEST 20: Screening excludes reviews/NMAs/peer-review reports but keeps primary RCTs',
+  JSON.stringify([reviewWithPatients.code, nmaAbstract.code, peerReviewDoc.code, decisionLetter.code, realRct.code])
+);
+
+// Test 21: Starting a new search clears the previous review's meta-analysis and PRISMA edits
+browserSandbox.STATE.includedPapers = [{ id: 'old' }];
+browserSandbox.STATE.metaResults = { isValid: true };
+browserSandbox.META_ANALYSIS_STATE.initiated = true;
+browserSandbox.META_ANALYSIS_STATE.studies = [{ id: 'old-study' }];
+browserSandbox.META_ANALYSIS_STATE.results = { isValid: true };
+if (browserSandbox.PRISMA_DIAGRAM_STATE) browserSandbox.PRISMA_DIAGRAM_STATE.isModifiedFromWorkflow = true;
+browserSandbox.clearReviewSession();
+assert(
+  browserSandbox.STATE.includedPapers.length === 0 &&
+  browserSandbox.STATE.metaResults === null &&
+  browserSandbox.META_ANALYSIS_STATE.initiated === false &&
+  browserSandbox.META_ANALYSIS_STATE.studies.length === 0 &&
+  browserSandbox.META_ANALYSIS_STATE.results === null &&
+  (!browserSandbox.PRISMA_DIAGRAM_STATE || browserSandbox.PRISMA_DIAGRAM_STATE.isModifiedFromWorkflow === false),
+  'TEST 21: clearReviewSession() (run at every new search) drops stale meta-analysis, included studies and PRISMA edits'
+);
+assert(
+  /function runPipeline\(\)[\s\S]{0,3000}clearReviewSession\(\);/.test(indexHtml),
+  'TEST 21.1: runPipeline() calls clearReviewSession() before retrieval'
+);
+
 console.log(`\n================================================================`);
 console.log(`🏆 INTEGRITY AUDIT SUMMARY: ${passCount} PASSED | ${failCount} FAILED`);
 console.log(`================================================================`);

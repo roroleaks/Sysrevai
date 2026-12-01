@@ -4,6 +4,21 @@ All notable methodology, statistical, screening, security, and export improvemen
 
 ---
 
+## [Fix] - Forest Plot "0 eligible studies" & New Review Reset
+
+Live testing on production showed two user-facing failures: the forest plot always reported
+"At least 2 studies are required (current eligible studies: 0)", and a new review inherited the previous one's state.
+
+### Root causes & fixes
+- **Europe PMC silently dropped (`fetchEuropePMC`)**: `resultType=core` takes 7–17 s, but the request was aborted at 7 s, so nearly every run fell back to OpenAlex/Crossref records with no numeric results. Timeout raised to 30 s.
+- **Reported ratios ignored (`meta-analysis-engine.js`)**: most trial abstracts give HR/RR/OR with 95% CI rather than 2×2 counts. Added `extractRatioSuggestionFromAbstract()` and generic inverse-variance pooling (SE = (ln U − ln L) / 3.92, Cochrane Handbook §6.3.2 / §10.3). Ratio suggestions still require reviewer confirmation; they are refused for RD pooling and mixed HR/RR/OR measures raise a warning.
+- **Reviews screened as primary studies (`classifyStudyDesign`)**: a `review` publication type was overridden by any title containing "patients"/"trial". Now only true design terms override it. Abstract-only secondary syntheses (e.g. "We conducted a systematic review and network meta-analysis of 19 RCTs") and Crossref peer-review reports / decision letters are excluded.
+- **Stale state between reviews (`clearReviewSession`)**: new helper used by `resetApp()` and at the start of every `runPipeline()`. Clears included studies, meta-analysis studies/results, PRISMA diagram edits, Step 3 cards, and returns Step 4 to the manuscript tab. Previously the second review opened on the old Meta-Analysis tab. `resetApp()` also clears the custom search query.
+- Forest plot, CSV, and PDF exports label ratio-based studies "Reported HR/RR/OR" instead of printing `null / null`.
+- Clearer error when no included abstract reports usable data.
+
+---
+
 ## [Phase 1] - Zero Data Fabrication & Truth in Synthesis (Commit `bece4c7`)
 
 ### `meta-analysis-engine.js`

@@ -2643,26 +2643,27 @@ function cancelPipeline() {
   setStep(1);
 }
 
-function resetApp() {
-  if (currentAbortController) {
-    currentAbortController.abort();
-    currentAbortController = null;
-  }
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem('SYSREVAI_PROJECT_STATE');
-    }
-  } catch (e) {}
+/**
+ * Clears every artefact of the previous review (results, meta-analysis, PRISMA edits,
+ * Step 3/4 DOM) so a new search always starts from a clean slate.
+ * Called by resetApp() and at the start of every runPipeline().
+ */
+function clearReviewSession() {
   STATE.papers = [];
   STATE.includedPapers = [];
   STATE.excludedPapers = [];
   STATE.borderlinePapers = [];
   STATE.review = null;
   STATE.metaResults = null;
+  STATE.partialNotice = null;
   STATE.rawCandidateCount = 0;
   STATE.duplicatesRemoved = 0;
   STATE.databaseHitCounts = {};
-  STATE.sourceCounts = { epmc: 0, s2: 0, openalex: 0, crossref: 0 };
+  STATE.sourceCounts = { epmc: 0, s2: 0, openalex: 0, crossref: 0, merged: 0 };
+  STATE.activeFilter = 'all';
+  lastRemovedPaper = null;
+  lastRemovedIndex = -1;
+
   if (window.META_ANALYSIS_STATE) {
     window.META_ANALYSIS_STATE.initiated = false;
     window.META_ANALYSIS_STATE.studies = [];
@@ -2673,6 +2674,49 @@ function resetApp() {
       window.renderMetaAnalysisInitialBanner();
     }
   }
+  if (window.PRISMA_DIAGRAM_STATE) {
+    window.PRISMA_DIAGRAM_STATE.isModifiedFromWorkflow = false;
+  }
+
+  // Step 3 / Step 4 DOM left over from the previous review
+  const cards = document.getElementById('paper-cards');
+  if (cards) cards.innerHTML = '';
+  ['step3-notice', 'step3-source-notice'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) { el.classList.add('hidden'); el.innerHTML = ''; }
+  });
+  document.querySelectorAll('#filter-buttons .filter-btn').forEach((b, i) => {
+    if (i === 0) b.classList.add('active'); else b.classList.remove('active');
+  });
+  const prismaModal = document.getElementById('prisma-editor-modal');
+  if (prismaModal) prismaModal.classList.add('hidden');
+  const importModal = document.getElementById('meta-import-study-modal');
+  if (importModal) importModal.classList.add('hidden');
+
+  // Next review opens on the manuscript tab, not wherever the last one was left
+  ['paper', 'prisma', 'rob', 'chars', 'references', 'audit', 'meta'].forEach(t => {
+    const el = document.getElementById(`tab-${t}`);
+    if (el) { if (t === 'paper') el.classList.remove('hidden'); else el.classList.add('hidden'); }
+  });
+  document.querySelectorAll('.tab-bar .tab-btn').forEach(b => b.classList.remove('active'));
+  const paperTabBtn = document.getElementById('tab-btn-paper');
+  if (paperTabBtn) paperTabBtn.classList.add('active');
+}
+
+function resetApp() {
+  if (currentAbortController) {
+    currentAbortController.abort();
+    currentAbortController = null;
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem('SYSREVAI_PROJECT_STATE');
+    }
+  } catch (e) {}
+  clearReviewSession();
+  STATE.topic = '';
+  const customQuery = document.getElementById('search-query-input');
+  if (customQuery) customQuery.value = '';
   selectAllSearchDatabases(true);
   setExampleTopic('GLP1');
   showSection('step-1');
@@ -2792,7 +2836,9 @@ async function fetchEuropePMC(topic, pageSize, yearRange, signal) {
   });
 
   const timeoutCtrl = new AbortController();
-  const timeoutId = setTimeout(() => timeoutCtrl.abort(), 7000);
+  // resultType=core (full abstracts) routinely takes 7–17 s; a short timeout silently
+  // dropped Europe PMC and left only abstract-poor OpenAlex/Crossref records.
+  const timeoutId = setTimeout(() => timeoutCtrl.abort(), 30000);
   const combinedSignal = signal ? anySignal([signal, timeoutCtrl.signal]) : timeoutCtrl.signal;
 
   try {
@@ -3419,14 +3465,24 @@ function classifyStudyDesign(paper) {
     || /\/eh[a-z]{2}\d+\.\d+$/i.test(doiLower)
     || /\b(zenodo|repository|escholarship|thesis|dissertation|negative results)\b/i.test(journalLower);
 
-  const isEmpiricalClinical = /\b(randomized|randomised|clinical trial|trial|multicenter|placebo-controlled|double-blind|cohort|patients|participants)\b/i.test(titleLower);
-  const isPubTypeReview = !isEmpiricalClinical && (
-    pubTypeList.some(t => /editorial|letter|comment|erratum|corrigendum|peer-review/i.test(t)) ||
+  // Only genuine primary-design words can override a "review" publication type.
+  // (Generic words such as "patients" or "trial" appear in most review titles too.)
+  const isEmpiricalClinical = /\b(randomized|randomised|placebo-controlled|double-blind|cohort study|case-control|cross-sectional)\b/i.test(titleLower);
+  const isPeerReviewArtifact = /^\s*(review for|decision letter for|author response for|reviewer report|response to reviewers)\b/i.test(titleLower)
+    || pubTypeList.some(t => /peer-review/i.test(t)) || typeLower === 'peer-review';
+  // Secondary syntheses that only reveal themselves in the abstract,
+  // e.g. "We conducted a systematic review and Bayesian network meta-analysis of 19 RCTs".
+  const absLower = rawAbstract.toLowerCase();
+  const isSecondarySynthesisAbstract = /\b(we|this study|this work|authors)\s+(conducted|performed|undertook|carried out|report)\s+(a|an)\s+(updated\s+)?(systematic review|meta-analysis|network meta-analysis|pooled analysis|umbrella review|scoping review|literature review|narrative review)\b/i.test(absLower)
+    || /\b(systematic review and (bayesian\s+|network\s+)*meta-analys[ie]s|network meta-analys[ie]s)\s+(of|including)\s+\d+/i.test(absLower)
+    || /\bnetwork meta-analysis\b/i.test(titleLower);
+  const isPubTypeReview = (
+    pubTypeList.some(t => /editorial|letter|comment|erratum|corrigendum/i.test(t)) ||
     (pubTypeList.some(t => /review/i.test(t)) && !pubTypeList.some(t => /clinical trial|research/i.test(t))) ||
     typeLower === 'review' || typeLower === 'editorial' || typeLower === 'letter' || typeLower === 'erratum'
-  );
+  ) && !isEmpiricalClinical;
 
-  if (isBookChapter || isProtocolOrDesign || isExplicitReviewTitle || isEditorialOrCommentary || isRhetoricalEditorial || isConferenceOrRepository || isPubTypeReview) {
+  if (isBookChapter || isProtocolOrDesign || isExplicitReviewTitle || isEditorialOrCommentary || isRhetoricalEditorial || isConferenceOrRepository || isPubTypeReview || isPeerReviewArtifact || isSecondarySynthesisAbstract) {
     return {
       code: 'ineligible-review',
       name: 'Non-Empirical Review / Editorial / Commentary',
@@ -3436,6 +3492,8 @@ function classifyStudyDesign(paper) {
       isEligible: false,
       exclusionReason: isBookChapter
         ? 'Book chapter or monograph'
+        : isPeerReviewArtifact
+        ? 'Peer-review report or decision letter (not a primary study)'
         : (isConferenceOrRepository 
           ? 'Conference supplement abstract or non-peer-reviewed repository upload' 
           : (isProtocolOrDesign ? 'Study protocol or trial design paper' : 'Non-primary literature (narrative review, secondary synthesis, editorial, or commentary)'))
@@ -5878,8 +5936,8 @@ async function exportSystematicReviewWordDoc() {
     let table3Rows = '';
     studies.forEach((s, idx) => {
       const bg = idx % 2 === 1 ? '#f8fafc' : '#ffffff';
-      const intData = isRatio ? `${s.e1} / ${s.n1}` : `${s.m1} ± ${s.s1} (N=${s.n1})`;
-      const ctrlData = isRatio ? `${s.e2} / ${s.n2}` : `${s.m2} ± ${s.s2} (N=${s.n2})`;
+      const intData = s.calc?.isGIV ? `Reported ${s.calc.reportedMeasure}` : (isRatio ? `${s.e1} / ${s.n1}` : `${s.m1} ± ${s.s1} (N=${s.n1})`);
+      const ctrlData = s.calc?.isGIV ? '—' : (isRatio ? `${s.e2} / ${s.n2}` : `${s.m2} ± ${s.s2} (N=${s.n2})`);
       const eff = (s.calc?.effect != null ? s.calc.effect : s.calc?.pointEstimate);
       const ciL = s.calc?.ciLow;
       const ciH = s.calc?.ciHigh;
@@ -6599,8 +6657,8 @@ async function exportSystematicReviewPDF() {
           doc.setLineWidth(0.5);
           doc.line(margin, y + rowH, margin + textWidth, y + rowH);
 
-          const intData = sanitizePdfText(isRatio ? `${s.e1} / ${s.n1}` : `${s.m1} ± ${s.s1} (N=${s.n1})`);
-          const ctrlData = sanitizePdfText(isRatio ? `${s.e2} / ${s.n2}` : `${s.m2} ± ${s.s2} (N=${s.n2})`);
+          const intData = sanitizePdfText(s.calc?.isGIV ? `Reported ${s.calc.reportedMeasure}` : (isRatio ? `${s.e1} / ${s.n1}` : `${s.m1} ± ${s.s1} (N=${s.n1})`));
+          const ctrlData = sanitizePdfText(s.calc?.isGIV ? '-' : (isRatio ? `${s.e2} / ${s.n2}` : `${s.m2} ± ${s.s2} (N=${s.n2})`));
           const eff = (s.calc?.effect != null ? s.calc.effect : s.calc?.pointEstimate);
           const ciL = s.calc?.ciLow;
           const ciH = s.calc?.ciHigh;
@@ -6977,6 +7035,10 @@ async function runPipeline() {
     if (typeof syncSearchSourceState === 'function') syncSearchSourceState();
   }
   const activeDbs = Object.keys(STATE.selectedDatabases).filter(k => STATE.selectedDatabases[k]);
+
+  // A new search must never inherit the previous review's included studies,
+  // meta-analysis or PRISMA edits.
+  clearReviewSession();
 
   currentAbortController = new AbortController();
   const signal = currentAbortController.signal;
