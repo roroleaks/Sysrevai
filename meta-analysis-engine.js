@@ -464,7 +464,12 @@ function executeMetaAnalysis(state) {
   });
 
   if (eligibleStudies.length < 2) {
-    errors.push(`At least 2 studies are required for quantitative meta-analysis (current eligible studies: ${eligibleStudies.length}).`);
+    const suggestedCount = (state.studies || []).filter(s => s.suggestedCounts && !s.verified).length;
+    if (suggestedCount > 0 && eligibleStudies.length + suggestedCount >= 2) {
+      warnings.push(`${suggestedCount} ${suggestedCount === 1 ? 'study has' : 'studies have'} extracted counts awaiting confirmation. Click "✓ Confirm All Suggested" to pool them.`);
+    } else {
+      errors.push(`At least 2 studies are required for quantitative meta-analysis (current eligible studies: ${eligibleStudies.length}${suggestedCount > 0 ? `, suggested awaiting confirmation: ${suggestedCount}` : ''}).`);
+    }
     return {
       isValid: false,
       errors,
@@ -699,8 +704,29 @@ function executeLeaveOneOutAnalysis(state) {
  */
 function renderForestPlotSVG(state, results) {
   if (!results || !results.isValid || !results.pooled) {
-    return `<div style="padding:48px 24px;text-align:center;color:#64748b;font-size:0.95rem;background:#f8fafc;border-radius:8px;border:1px dashed #cbd5e1">
-      📊 <strong>No Forest Plot available.</strong> At least 2 eligible studies with complete numerical counts are required for statistical pooling.
+    const studies = (state && Array.isArray(state.studies)) ? state.studies : [];
+    const confirmedCount = studies.filter(s => s.includedInPool === true && s.verified === true && s.status !== 'suggested').length;
+    const suggestedCount = studies.filter(s => s.suggestedCounts && !s.verified).length;
+
+    if (confirmedCount + suggestedCount >= 2 && suggestedCount > 0) {
+      return `<div style="padding:40px 24px;text-align:center;color:#0f172a;font-size:0.95rem;background:linear-gradient(135deg,#f0fdfa 0%,#e6fffa 100%);border-radius:10px;border:1.5px dashed #0f6b6b">
+        <div style="font-size:1.1rem;font-weight:700;color:#0f6b6b;margin-bottom:8px;">📊 Forest Plot Ready to Generate</div>
+        <p style="margin:0 0 16px;color:#334155;font-size:0.88rem;max-width:560px;margin-left:auto;margin-right:auto;line-height:1.5;">
+          <strong>${suggestedCount}</strong> ${suggestedCount === 1 ? 'study has' : 'studies have'} extracted arm counts awaiting reviewer confirmation${confirmedCount > 0 ? ` (${confirmedCount} already confirmed)` : ''}. Verify the suggested counts in the table below or confirm all to pool and render the Forest Plot.
+        </p>
+        <button type="button" onclick="confirmAllSuggestedStudies()" style="padding:9px 18px;font-size:0.88rem;font-weight:700;background:#0f6b6b;color:#fff;border:none;border-radius:8px;cursor:pointer;box-shadow:0 2px 8px rgba(15,107,107,0.2);">✓ Confirm All Suggested &amp; Render Plot</button>
+      </div>`;
+    }
+
+    return `<div style="padding:40px 24px;text-align:center;color:#64748b;font-size:0.95rem;background:#f8fafc;border-radius:10px;border:1px dashed #cbd5e1">
+      <div style="font-size:1.05rem;font-weight:700;color:#334155;margin-bottom:8px;">📊 No Forest Plot Available Yet</div>
+      <p style="margin:0 0 14px;font-size:0.86rem;max-width:600px;margin-left:auto;margin-right:auto;line-height:1.5;">
+        At least <strong>2</strong> eligible studies with complete numerical counts are required for statistical pooling (currently <strong>${confirmedCount}</strong> confirmed${suggestedCount > 0 ? `, <strong>${suggestedCount}</strong> suggested` : ''} out of ${studies.length} included). Many published abstracts report only Hazard Ratios or narrative summaries without raw 2×2 counts.
+      </p>
+      <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
+        <button type="button" onclick="openImportStudyModal()" style="padding:8px 14px;font-size:0.84rem;font-weight:600;background:#0f6b6b;color:#fff;border:none;border-radius:6px;cursor:pointer;">+ Enter / Upload Study Counts</button>
+        <button type="button" onclick="triggerMetaCSVImport()" style="padding:8px 14px;font-size:0.84rem;font-weight:600;background:#fff;color:#334155;border:1px solid #cbd5e1;border-radius:6px;cursor:pointer;">📥 Import CSV</button>
+      </div>
     </div>`;
   }
 
@@ -1352,6 +1378,37 @@ function extractBinarySuggestionFromAbstract(abstractText) {
   const arm1Keywords = /\b(intervention|treatment|experimental|active|aspirin|lda|low-dose aspirin|drug|exposed)\b/i;
   const arm2Keywords = /\b(control|placebo|standard(?:\s+of)?\s+care|unexposed|usual care)\b/i;
 
+  // 0. Generic two-arm pattern, independent of drug name:
+  //    "512 of 3131 patients (16.4%) in the dapagliflozin group and in 610 of 3132 patients (19.5%) in the placebo group"
+  //    "events occurred in 30/150 (20%) of the semaglutide arm versus 45/148 (30%) of the control arm"
+  const NUM = '(\\d{1,3}(?:,\\d{3})+|\\d{1,6})';
+  const COUNT = `${NUM}\\s*(?:\\/|\\s+of\\s+)\\s*${NUM}`;
+  const NOUN = '(?:\\s+(?:patients|participants|subjects|women|men|infants|neonates|children|pregnancies|persons|people|individuals))?';
+  const PCT = '(?:\\s*\\([^)]{0,40}\\))?';
+  const ARM = '(?:in|on|of|among|receiving|assigned\\s+to|randomi[sz]ed\\s+to)\\s+(?:the\\s+)?([A-Za-z][\\w\\s\\-+/]{1,50}?)\\s+(?:group|arm|cohort)\\b';
+  const twoArm = new RegExp(`${COUNT}${NOUN}${PCT}\\s*${ARM}[^;]{0,80}?${COUNT}${NOUN}${PCT}\\s*${ARM}`, 'i');
+  const toInt = v => parseInt(String(v).replace(/,/g, ''), 10);
+
+  for (const sent of sents) {
+    const m = sent.match(twoArm);
+    if (!m) continue;
+    const a = { e: toInt(m[1]), n: toInt(m[2]), label: m[3].trim() };
+    const b = { e: toInt(m[4]), n: toInt(m[5]), label: m[6].trim() };
+    const aIsCtrl = arm2Keywords.test(a.label);
+    const bIsCtrl = arm2Keywords.test(b.label);
+    if (aIsCtrl === bIsCtrl) continue; // cannot tell which arm is the comparator: do not guess
+    const trt = aIsCtrl ? b : a;
+    const ctl = aIsCtrl ? a : b;
+    if (trt.n > 0 && ctl.n > 0 && trt.e <= trt.n && ctl.e <= ctl.n) {
+      return {
+        e1: trt.e, n1: trt.n, e2: ctl.e, n2: ctl.n,
+        arm1Label: trt.label, arm2Label: ctl.label,
+        evidenceText: sent.trim(),
+        type: 'binary'
+      };
+    }
+  }
+
   for (const sent of sents) {
     // 1. Percentage comparison with stated N per arm:
     // e.g. "pre-eclampsia (10.0% vs. 34.0%… 50 exposed and 50 unexposed)"
@@ -1442,6 +1499,78 @@ function extractBinarySuggestionFromAbstract(abstractText) {
           n2,
           arm1Label: fracMatch2[6],
           arm2Label: fracMatch2[3],
+          evidenceText: sent.trim(),
+          type: 'binary'
+        };
+      }
+    }
+  }
+
+  // 3. Multi-sentence fallback: Arm sample sizes (n = X) in Methods + event counts/percentages in Results
+  let armN1 = null, armN2 = null, trtLabel = null, ctlLabel = null;
+  const nParenRe = /([A-Za-z][\w\-+/]{1,35})\s*\(\s*n\s*=\s*(\d{1,3}(?:,\d{3})+|\d{1,6})\s*\)/gi;
+  const nGroupRe = new RegExp(`${NUM}${NOUN}\\s*(?:in|assigned\\s+to|randomi[sz]ed\\s+to)\\s+(?:the\\s+)?([A-Za-z][\\w\\s\\-+/]{1,40}?)\\s+(?:group|arm|cohort)\\b`, 'gi');
+
+  for (const sent of sents) {
+    const parenMatches = [...sent.matchAll(nParenRe)].map(m => ({ label: m[1].trim(), n: toInt(m[2]) }));
+    const groupMatches = [...sent.matchAll(nGroupRe)].map(m => ({ label: m[3] ? m[3].trim() : m[2].trim(), n: toInt(m[1]) }));
+    const candidates = parenMatches.length >= 2 ? parenMatches : groupMatches;
+    if (candidates.length >= 2) {
+      const a = candidates[0], b = candidates[1];
+      const aIsCtrl = arm2Keywords.test(a.label);
+      const bIsCtrl = arm2Keywords.test(b.label);
+      if (aIsCtrl !== bIsCtrl && a.n > 0 && b.n > 0) {
+        armN1 = aIsCtrl ? b.n : a.n;
+        armN2 = aIsCtrl ? a.n : b.n;
+        trtLabel = aIsCtrl ? b.label : a.label;
+        ctlLabel = aIsCtrl ? a.label : b.label;
+        break;
+      }
+    }
+  }
+
+  if (armN1 && armN2) {
+    // 3a. Event count + (%) per arm without repeating "/ N"
+    const evPctArmRe = new RegExp(`${NUM}${NOUN}\\s*\\(\\s*\\d+(?:\\.\\d+)?\\s*%\\s*\\)\\s*${ARM}[^;]{0,80}?${NUM}${NOUN}\\s*\\(\\s*\\d+(?:\\.\\d+)?\\s*%\\s*\\)\\s*${ARM}`, 'i');
+    for (const sent of sents) {
+      const m = sent.match(evPctArmRe);
+      if (!m) continue;
+      const a = { e: toInt(m[1]), label: m[2].trim() };
+      const b = { e: toInt(m[3]), label: m[4].trim() };
+      const aIsCtrl = arm2Keywords.test(a.label);
+      const bIsCtrl = arm2Keywords.test(b.label);
+      if (aIsCtrl === bIsCtrl) continue;
+      const e1 = aIsCtrl ? b.e : a.e;
+      const e2 = aIsCtrl ? a.e : b.e;
+      if (e1 <= armN1 && e2 <= armN2) {
+        return {
+          e1, n1: armN1, e2, n2: armN2,
+          arm1Label: aIsCtrl ? b.label : a.label,
+          arm2Label: aIsCtrl ? a.label : b.label,
+          evidenceText: sent.trim(),
+          type: 'binary'
+        };
+      }
+    }
+
+    // 3b. Percentage comparison (e.g. "16.3% in the dapagliflozin group vs 21.2% in the placebo group")
+    const pctArmRe = new RegExp(`(\\d{1,2}(?:\\.\\d+)?)\\s*%\\s*(?:in|on|of|among)\\s+(?:the\\s+)?([A-Za-z][\\w\\s\\-+/]{1,40}?)\\s+(?:group|arm|cohort)[^;]{0,60}?(\\d{1,2}(?:\\.\\d+)?)\\s*%\\s*(?:in|on|of|among)\\s+(?:the\\s+)?([A-Za-z][\\w\\s\\-+/]{1,40}?)\\s+(?:group|arm|cohort)`, 'i');
+    for (const sent of sents) {
+      const m = sent.match(pctArmRe);
+      if (!m) continue;
+      const a = { p: parseFloat(m[1]), label: m[2].trim() };
+      const b = { p: parseFloat(m[3]), label: m[4].trim() };
+      const aIsCtrl = arm2Keywords.test(a.label);
+      const bIsCtrl = arm2Keywords.test(b.label);
+      if (aIsCtrl === bIsCtrl) continue;
+      const p1 = aIsCtrl ? b.p : a.p;
+      const p2 = aIsCtrl ? a.p : b.p;
+      const e1 = Math.round(armN1 * (p1 / 100));
+      const e2 = Math.round(armN2 * (p2 / 100));
+      if (e1 <= armN1 && e2 <= armN2) {
+        return {
+          e1, n1: armN1, e2, n2: armN2,
+          arm1Label: trtLabel, arm2Label: ctlLabel,
           evidenceText: sent.trim(),
           type: 'binary'
         };

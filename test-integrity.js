@@ -347,6 +347,95 @@ const emptyStorageSandbox = { ...browserSandbox, localStorage: { getItem: () => 
 const restoredEmpty = browserSandbox.loadProjectState.call(emptyStorageSandbox);
 assert(restoredEmpty === false, 'TEST 14: loadProjectState safely rejects empty state object to allow default example topic hydration');
 
+// Test 15: Multi-word exclusion criterion requires >= half of terms (single common word must not exclude)
+const rctForExclusionTest = {
+  title: 'Randomized Controlled Trial of Dapagliflozin in Heart Failure',
+  abstract: 'In this clinical trial, 600 heart failure patients were randomized to dapagliflozin or placebo to evaluate primary cardiovascular mortality outcomes.'
+};
+const excRes1 = screenPaperAgainstCriteria(
+  rctForExclusionTest,
+  'Dapagliflozin in heart failure',
+  { population: 'heart failure', intervention: 'dapagliflozin', comparator: 'placebo', outcome: 'mortality', studyDesign: 'RCT' },
+  [],
+  ['Exclude studies without primary clinical data']
+);
+assert(excRes1.status === 'INCLUDED' && (!excRes1.violatedExclusions || excRes1.violatedExclusions.length === 0), 'TEST 15.1: Multi-word exclusion rule does not exclude RCT on single common words ("primary", "clinical") (got: ' + excRes1.status + ')');
+
+const pediatricPaper = {
+  title: 'Randomized Trial in Pediatric Congenital Heart Disease',
+  abstract: 'We evaluated children with congenital heart disease in a multicenter trial.'
+};
+const excRes2 = screenPaperAgainstCriteria(
+  pediatricPaper,
+  'Dapagliflozin in heart failure',
+  { population: 'heart failure', intervention: 'dapagliflozin', comparator: 'placebo', outcome: 'mortality', studyDesign: 'RCT' },
+  [],
+  ['pediatric congenital heart disease']
+);
+assert(excRes2.status === 'EXCLUDED', 'TEST 15.2: Multi-word exclusion rule excludes paper matching >= half of its terms (got: ' + excRes2.status + ')');
+
+// Test 16: Generic two-arm binary extraction independent of drug name
+const dapaAbstract = 'The primary outcome occurred in 512 of 3131 patients (16.4%) in the dapagliflozin group and in 610 of 3132 patients (19.5%) in the placebo group.';
+const dapaExt = extractBinarySuggestionFromAbstract(dapaAbstract);
+assert(
+  dapaExt && dapaExt.e1 === 512 && dapaExt.n1 === 3131 && dapaExt.e2 === 610 && dapaExt.n2 === 3132 &&
+  /dapagliflozin/i.test(dapaExt.arm1Label) && /placebo/i.test(dapaExt.arm2Label),
+  'TEST 16.1: Generic two-arm binary extraction parses "512 of 3131 ... in the dapagliflozin group and in 610 of 3132 ... in the placebo group"'
+);
+
+const reversedArmAbstract = 'Events occurred in 45/148 (30%) of the control arm versus 30/150 (20%) of the semaglutide arm.';
+const reversedExt = extractBinarySuggestionFromAbstract(reversedArmAbstract);
+assert(
+  reversedExt && reversedExt.e1 === 30 && reversedExt.n1 === 150 && reversedExt.e2 === 45 && reversedExt.n2 === 148 &&
+  /semaglutide/i.test(reversedExt.arm1Label) && /control/i.test(reversedExt.arm2Label),
+  'TEST 16.2: Generic two-arm binary extraction assigns treatment vs control correctly even when control arm appears first'
+);
+
+const ambiguousArmAbstract = 'Outcomes were reported in 10/50 in the drug A group and 12/50 in the drug B group.';
+const ambiguousExt = extractBinarySuggestionFromAbstract(ambiguousArmAbstract);
+assert(
+  ambiguousExt === null,
+  'TEST 16.3: Ambiguous two-arm counts without identifiable comparator arm return null instead of guessing'
+);
+
+const multiSentAbstract1 = 'Methods: We randomly assigned 4,744 patients with heart failure to receive dapagliflozin (n = 2,373) or placebo (n = 2,371). Results: The primary outcome occurred in 386 patients (16.3%) in the dapagliflozin group and in 502 patients (21.2%) in the placebo group.';
+const multiExt1 = extractBinarySuggestionFromAbstract(multiSentAbstract1);
+assert(
+  multiExt1 && multiExt1.e1 === 386 && multiExt1.n1 === 2373 && multiExt1.e2 === 502 && multiExt1.n2 === 2371,
+  'TEST 16.4: Multi-sentence extraction combines Methods (n=2,373 vs n=2,371) with Results event counts (386 vs 502)'
+);
+
+const multiSentAbstract2 = 'Methods: We enrolled 2,373 patients in the dapagliflozin group and 2,371 in the placebo group. Results: The primary outcome occurred in 16.3% in the dapagliflozin group vs 21.2% in the placebo group.';
+const multiExt2 = extractBinarySuggestionFromAbstract(multiSentAbstract2);
+assert(
+  multiExt2 && multiExt2.e1 === 387 && multiExt2.n1 === 2373 && multiExt2.e2 === 503 && multiExt2.n2 === 2371,
+  'TEST 16.5: Multi-sentence extraction combines Methods arm Ns with Results arm percentages'
+);
+
+// Test 17: Context-aware Forest Plot empty state
+const pendingState = {
+  studies: [
+    { studyId: 'Trial A (2024)', includedInPool: false, verified: false, suggestedCounts: { e1: 10, n1: 100, e2: 20, n2: 100 } },
+    { studyId: 'Trial B (2024)', includedInPool: false, verified: false, suggestedCounts: { e1: 15, n1: 100, e2: 25, n2: 100 } }
+  ]
+};
+const readySvg = renderForestPlotSVG(pendingState, { isValid: false, pooled: null });
+assert(
+  readySvg.includes('Forest Plot Ready to Generate') && readySvg.includes('confirmAllSuggestedStudies()'),
+  'TEST 17.1: Forest Plot empty state prompts one-click confirmation when >=2 suggested studies are ready'
+);
+
+const emptyStateNoCounts = {
+  studies: [
+    { studyId: 'Trial A (2024)', includedInPool: false, verified: false, suggestedCounts: null }
+  ]
+};
+const emptySvg = renderForestPlotSVG(emptyStateNoCounts, { isValid: false, pooled: null });
+assert(
+  emptySvg.includes('No Forest Plot Available Yet') && emptySvg.includes('openImportStudyModal()'),
+  'TEST 17.2: Forest Plot empty state offers manual entry / CSV import when <2 studies have counts'
+);
+
 console.log(`\n================================================================`);
 console.log(`🏆 INTEGRITY AUDIT SUMMARY: ${passCount} PASSED | ${failCount} FAILED`);
 console.log(`================================================================`);

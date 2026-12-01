@@ -4002,7 +4002,11 @@ function screenPaperAgainstCriteria(paper, topic, pico, incCriteria = [], excCri
         .split(/\s+/)
         .filter(w => w.length >= 4);
 
-      if (ruleTerms.length > 0 && ruleTerms.some(t => new RegExp(`\\b${escapeRegex(t)}\\b`, 'i').test(text))) {
+      // A single common word ("primary", "data", "without", "clinical") must not exclude a paper.
+      // Short rules (1-2 terms) need every term; longer rules need at least half of their terms.
+      const matchedTerms = ruleTerms.filter(t => new RegExp(`\\b${escapeRegex(t)}\\b`, 'i').test(text));
+      const needed = ruleTerms.length <= 2 ? ruleTerms.length : Math.ceil(ruleTerms.length / 2);
+      if (ruleTerms.length > 0 && matchedTerms.length >= needed) {
         status = 'EXCLUDED';
         primaryReason = `Exclusion: Matched user-defined exclusion criterion ("${rule.slice(0, 50)}")`;
         violatedExclusions.push(rule);
