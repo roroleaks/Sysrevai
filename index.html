@@ -1237,6 +1237,7 @@ sup.cite-num:hover, .cite-num:hover, .cite-apa:hover, .cite-harvard:hover {
     </div>
     <!-- Right: Author & Project Actions -->
     <div class="hdr-right" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <button type="button" class="mini-btn" onclick="resetApp()" style="background:#fff1f2;color:#be123c;border:1px solid #fecdd3;border-radius:6px;padding:6px 12px;font-size:0.8rem;font-weight:600;cursor:pointer;" title="Clear saved session and start a new review">↩ New Review</button>
       <button type="button" class="mini-btn" onclick="exportProjectJSON()" style="background:#0f6b6b;color:#fff;border:none;border-radius:6px;padding:6px 12px;font-size:0.8rem;font-weight:600;cursor:pointer;" title="Export review workspace to JSON">💾 Export Project (.json)</button>
       <button type="button" class="mini-btn" onclick="document.getElementById('import-project-file').click()" style="background:#e2e8f0;color:#0f172a;border:none;border-radius:6px;padding:6px 12px;font-size:0.8rem;font-weight:600;cursor:pointer;" title="Import review workspace from JSON">📂 Import Project</button>
       <input type="file" id="import-project-file" accept=".json" onchange="handleProjectFileImport(event)" style="display:none"/>
@@ -2643,12 +2644,25 @@ function cancelPipeline() {
 }
 
 function resetApp() {
-  if (currentAbortController) currentAbortController.abort();
+  if (currentAbortController) {
+    currentAbortController.abort();
+    currentAbortController = null;
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem('SYSREVAI_PROJECT_STATE');
+    }
+  } catch (e) {}
   STATE.papers = [];
   STATE.includedPapers = [];
   STATE.excludedPapers = [];
   STATE.borderlinePapers = [];
   STATE.review = null;
+  STATE.metaResults = null;
+  STATE.rawCandidateCount = 0;
+  STATE.duplicatesRemoved = 0;
+  STATE.databaseHitCounts = {};
+  STATE.sourceCounts = { epmc: 0, s2: 0, openalex: 0, crossref: 0 };
   if (window.META_ANALYSIS_STATE) {
     window.META_ANALYSIS_STATE.initiated = false;
     window.META_ANALYSIS_STATE.studies = [];
@@ -2660,6 +2674,7 @@ function resetApp() {
     }
   }
   selectAllSearchDatabases(true);
+  setExampleTopic('GLP1');
   showSection('step-1');
   setStep(1);
 }
@@ -7200,10 +7215,10 @@ function applyProjectData(data) {
     STATE.databaseHitCounts = s.databaseHitCounts || {};
     updatePrismaAndCounters();
     renderPaperCards();
-    const step3 = document.getElementById('step-3');
-    if (step3) step3.classList.remove('hidden');
-    const step2 = document.getElementById('step-2');
-    if (step2) step2.classList.add('hidden');
+    if (!s.review) {
+      showSection('step-3');
+      setStep(3);
+    }
   }
 
   if (s.review) {
@@ -7212,8 +7227,8 @@ function applyProjectData(data) {
     if (typeof renderCharsTable === 'function') renderCharsTable(STATE.includedPapers || []);
     if (typeof renderRobTable === 'function') renderRobTable(STATE.includedPapers || []);
     if (typeof renderAuditReport === 'function') renderAuditReport(s.review, STATE.includedPapers || []);
-    const step4 = document.getElementById('step-4');
-    if (step4) step4.classList.remove('hidden');
+    showSection('step-4');
+    setStep(4);
   }
 
   if (data.metaState && typeof META_ANALYSIS_STATE !== 'undefined') {
@@ -7288,6 +7303,7 @@ window.saveProjectState = saveProjectState;
 window.loadProjectState = loadProjectState;
 window.exportProjectJSON = exportProjectJSON;
 window.handleProjectFileImport = handleProjectFileImport;
+window.resetApp = resetApp;
 
 // ═══════════════════════════════════════════════════════════════
 // SCIENTIFIC & CLINICAL AI ADVISORY DISCLAIMER CONTROLLER

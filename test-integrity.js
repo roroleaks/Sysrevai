@@ -312,7 +312,7 @@ let browserCoexistenceError = null;
 const browserSandbox = {
   window: {},
   document: {
-    getElementById: () => ({ value: '', classList: { add: () => {}, remove: () => {}, contains: () => false }, style: {}, addEventListener: () => {}, scrollIntoView: () => {} }),
+    getElementById: () => ({ value: '', classList: { add: () => {}, remove: () => {}, contains: () => false }, style: {}, addEventListener: () => {}, scrollIntoView: () => {}, querySelector: () => ({}) }),
     querySelector: () => ({ style: {} }),
     querySelectorAll: () => [],
     addEventListener: () => {},
@@ -434,6 +434,30 @@ const emptySvg = renderForestPlotSVG(emptyStateNoCounts, { isValid: false, poole
 assert(
   emptySvg.includes('No Forest Plot Available Yet') && emptySvg.includes('openImportStudyModal()'),
   'TEST 17.2: Forest Plot empty state offers manual entry / CSV import when <2 studies have counts'
+);
+
+// Test 18: resetApp clears localStorage, STATE, and META_ANALYSIS_STATE
+let removedStorageKey = null;
+browserSandbox.localStorage = {
+  getItem: () => null,
+  setItem: () => {},
+  removeItem: (k) => { removedStorageKey = k; }
+};
+browserSandbox.window.scrollTo = () => {};
+browserSandbox.STATE.papers = [{ id: 'p1' }];
+browserSandbox.STATE.review = { title: 'Old Review' };
+browserSandbox.STATE.metaResults = { isValid: true };
+browserSandbox.META_ANALYSIS_STATE.studies = [{ id: 's1' }];
+browserSandbox.META_ANALYSIS_STATE.results = { isValid: true };
+browserSandbox.resetApp();
+assert(
+  removedStorageKey === 'SYSREVAI_PROJECT_STATE' &&
+  browserSandbox.STATE.papers.length === 0 &&
+  browserSandbox.STATE.review === null &&
+  browserSandbox.STATE.metaResults === null &&
+  browserSandbox.META_ANALYSIS_STATE.studies.length === 0 &&
+  browserSandbox.META_ANALYSIS_STATE.results === null,
+  'TEST 18: resetApp() clears localStorage, STATE, and META_ANALYSIS_STATE for a clean restart'
 );
 
 console.log(`\n================================================================`);
