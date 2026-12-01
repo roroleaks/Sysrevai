@@ -934,9 +934,29 @@ function renderForestPlotSVG(state, results) {
  * Prominently flags that asymmetry is an exploratory assessment of small-study effects, not proof of bias.
  */
 function renderFunnelPlotSVG(state, results) {
+  const studies = (state && Array.isArray(state.studies)) ? state.studies : [];
+  const confirmedCount = studies.filter(s => s.includedInPool === true && s.verified === true && s.status !== 'suggested').length;
+  const suggestedCount = studies.filter(s => s.suggestedCounts && !s.verified).length;
+
   if (!results || !results.isValid || !results.pooled) {
-    return `<div style="padding:48px 24px;text-align:center;color:#64748b;font-size:0.95rem;background:#f8fafc;border-radius:8px;border:1px dashed #cbd5e1">
-      📐 <strong>No Funnel Plot available.</strong> At least 3 eligible studies are required for small-study effect inspection.
+    if (confirmedCount + suggestedCount >= 3 && suggestedCount > 0) {
+      return `<div style="padding:40px 24px;text-align:center;color:#0f172a;font-size:0.95rem;background:linear-gradient(135deg,#f0fdfa 0%,#e6fffa 100%);border-radius:10px;border:1.5px dashed #0f6b6b">
+        <div style="font-size:1.1rem;font-weight:700;color:#0f6b6b;margin-bottom:8px;">📐 Funnel Plot Ready to Generate</div>
+        <p style="margin:0 0 16px;color:#334155;font-size:0.88rem;max-width:560px;margin-left:auto;margin-right:auto;line-height:1.5;">
+          <strong>${suggestedCount}</strong> ${suggestedCount === 1 ? 'study has' : 'studies have'} extracted counts awaiting confirmation${confirmedCount > 0 ? ` (${confirmedCount} already confirmed)` : ''}. Confirm them to pool and render the Funnel Plot.
+        </p>
+        <button type="button" onclick="confirmAllSuggestedStudies()" style="padding:9px 18px;font-size:0.88rem;font-weight:700;background:#0f6b6b;color:#fff;border:none;border-radius:8px;cursor:pointer;">✓ Confirm All Suggested &amp; Render Plot</button>
+      </div>`;
+    }
+    return `<div style="padding:40px 24px;text-align:center;color:#64748b;font-size:0.95rem;background:#f8fafc;border-radius:10px;border:1px dashed #cbd5e1">
+      <div style="font-size:1.05rem;font-weight:700;color:#334155;margin-bottom:8px;">📐 No Funnel Plot Available Yet</div>
+      <p style="margin:0 0 14px;font-size:0.86rem;max-width:600px;margin-left:auto;margin-right:auto;line-height:1.5;">
+        At least <strong>3</strong> eligible studies with complete arm counts are required for Egger's test &amp; funnel plot inspection (currently <strong>${confirmedCount}</strong> confirmed${suggestedCount > 0 ? `, <strong>${suggestedCount}</strong> suggested` : ''} out of ${studies.length} included). Most abstracts omit raw 2×2 counts; enter counts from full text or import a CSV to reach 3+ studies.
+      </p>
+      <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
+        <button type="button" onclick="openImportStudyModal()" style="padding:8px 14px;font-size:0.84rem;font-weight:600;background:#0f6b6b;color:#fff;border:none;border-radius:6px;cursor:pointer;">+ Enter / Upload Study Counts</button>
+        <button type="button" onclick="triggerMetaCSVImport()" style="padding:8px 14px;font-size:0.84rem;font-weight:600;background:#fff;color:#334155;border:1px solid #cbd5e1;border-radius:6px;cursor:pointer;">📥 Import CSV</button>
+      </div>
     </div>`;
   }
 
@@ -1096,9 +1116,29 @@ function renderFunnelPlotSVG(state, results) {
  * when each individual study is omitted, identifying outlier or dominating studies.
  */
 function renderSensitivityPlotSVG(state, results) {
+  const studies = (state && Array.isArray(state.studies)) ? state.studies : [];
+  const confirmedCount = studies.filter(s => s.includedInPool === true && s.verified === true && s.status !== 'suggested').length;
+  const suggestedCount = studies.filter(s => s.suggestedCounts && !s.verified).length;
+
   if (!results || !results.isValid || !results.pooled) {
-    return `<div style="padding:48px 24px;text-align:center;color:#64748b;font-size:0.95rem;background:#f8fafc;border-radius:8px;border:1px dashed #cbd5e1">
-      🔍 <strong>No Sensitivity Plot available.</strong> At least 3 eligible studies are required for leave-one-out sensitivity analysis.
+    if (confirmedCount + suggestedCount >= 3 && suggestedCount > 0) {
+      return `<div style="padding:40px 24px;text-align:center;color:#0f172a;font-size:0.95rem;background:linear-gradient(135deg,#f0fdfa 0%,#e6fffa 100%);border-radius:10px;border:1.5px dashed #0f6b6b">
+        <div style="font-size:1.1rem;font-weight:700;color:#0f6b6b;margin-bottom:8px;">🔍 Sensitivity Plot Ready to Generate</div>
+        <p style="margin:0 0 16px;color:#334155;font-size:0.88rem;max-width:560px;margin-left:auto;margin-right:auto;line-height:1.5;">
+          <strong>${suggestedCount}</strong> ${suggestedCount === 1 ? 'study has' : 'studies have'} extracted counts awaiting confirmation${confirmedCount > 0 ? ` (${confirmedCount} already confirmed)` : ''}. Confirm them to run leave-one-out sensitivity analysis.
+        </p>
+        <button type="button" onclick="confirmAllSuggestedStudies()" style="padding:9px 18px;font-size:0.88rem;font-weight:700;background:#0f6b6b;color:#fff;border:none;border-radius:8px;cursor:pointer;">✓ Confirm All Suggested &amp; Render Plot</button>
+      </div>`;
+    }
+    return `<div style="padding:40px 24px;text-align:center;color:#64748b;font-size:0.95rem;background:#f8fafc;border-radius:10px;border:1px dashed #cbd5e1">
+      <div style="font-size:1.05rem;font-weight:700;color:#334155;margin-bottom:8px;">🔍 No Sensitivity Plot Available Yet</div>
+      <p style="margin:0 0 14px;font-size:0.86rem;max-width:600px;margin-left:auto;margin-right:auto;line-height:1.5;">
+        At least <strong>3</strong> eligible studies with complete arm counts are required for leave-one-out sensitivity analysis (currently <strong>${confirmedCount}</strong> confirmed${suggestedCount > 0 ? `, <strong>${suggestedCount}</strong> suggested` : ''} out of ${studies.length} included). Enter counts from full text or import a CSV to reach 3+ studies.
+      </p>
+      <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
+        <button type="button" onclick="openImportStudyModal()" style="padding:8px 14px;font-size:0.84rem;font-weight:600;background:#0f6b6b;color:#fff;border:none;border-radius:6px;cursor:pointer;">+ Enter / Upload Study Counts</button>
+        <button type="button" onclick="triggerMetaCSVImport()" style="padding:8px 14px;font-size:0.84rem;font-weight:600;background:#fff;color:#334155;border:1px solid #cbd5e1;border-radius:6px;cursor:pointer;">📥 Import CSV</button>
+      </div>
     </div>`;
   }
 
